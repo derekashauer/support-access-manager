@@ -226,14 +226,28 @@ only by heuristics and stored as digits only (e.g. a phone number saved as
 (`555-123-4567`) are still masked. Fields that are *known* to be PII — such as
 the WooCommerce getters below — are masked even when numeric.
 
-### WooCommerce
+### Masking data behind getter/output filters
 
-WooCommerce order and customer data (including with High-Performance Order
-Storage, where it lives in custom tables rather than post meta) is masked via
-WooCommerce's own getter filters, so billing/shipping name, company, address,
-email, phone and postcode, the customer IP and customer note are all masked on
-order and customer screens. You can add more getter hooks with the
-`support_access_anonymize_wc_getters` filter.
+Some data isn't read through core meta/option filters — for example
+WooCommerce order and customer objects (which use their own CRUD getters, and
+store data in custom tables under High-Performance Order Storage). For these,
+the masker can be attached to any filter hook via
+`support_access_anonymize_filters`:
+
+```php
+add_filter( 'support_access_anonymize_filters', function ( $hooks, $user_id ) {
+    $hooks[] = 'my_plugin_get_member_email';
+    $hooks[] = 'my_plugin_get_member_phone';
+    return $hooks;
+}, 10, 2 );
+```
+
+WooCommerce order/customer getters (billing/shipping name, company, address,
+email, phone, postcode, customer IP and note) are included as **built-in
+defaults** when WooCommerce is active, so those screens are masked on both
+legacy and HPOS storage out of the box. Values passing through a listed hook
+are masked even when numeric, since listing the hook is an explicit declaration
+that the field is PII.
 
 ### Levels
 
@@ -289,6 +303,9 @@ add_filter( 'support_access_anonymize_exclude_keys', function ( $keys, $user_id 
 // Toggle value scanning, or force masking on/off entirely.
 add_filter( 'support_access_anonymize_enable_value_scan', '__return_true' );
 add_filter( 'support_access_is_anonymized', function ( $enabled, $user_id ) { return $enabled; }, 10, 2 );
+
+// Attach the masker to any getter/output filter (not WooCommerce specific).
+add_filter( 'support_access_anonymize_filters', function ( $hooks, $user_id ) { return $hooks; }, 10, 2 );
 ```
 
 ---

@@ -870,54 +870,69 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				add_filter( 'get_comment_author_email', array( $this, 'mask_string_filter' ) );
 			}
 
-			// WooCommerce stores order/customer data outside core meta (e.g. HPOS
-			// custom tables) and exposes it through getter filters. Hook those so
-			// order and customer PII is masked regardless of the storage backend.
-			if ( function_exists( 'WC' ) ) {
-				$this->register_woocommerce_filters();
-			}
+			// Attach the PII masker to arbitrary object getter/output filters.
+			// WooCommerce order/customer getters are included as built-in
+			// defaults, but any plugin can register its own hooks via the
+			// support_access_anonymize_filters filter below.
+			$this->register_masking_filters( $user_id );
 		}
 
 		/**
-		 * Register WooCommerce order/customer getter filters for masking.
+		 * Attach the PII masker to a list of filter hooks.
 		 *
-		 * These fire whether orders are stored as posts or in HPOS tables.
+		 * This is how sensitive data that is not read through core meta/option
+		 * filters (e.g. WooCommerce CRUD getters, which work on both legacy and
+		 * HPOS storage, or any other plugin's getter/output filters) gets masked.
+		 *
+		 * @param int $user_id The support user ID.
 		 */
-		private function register_woocommerce_filters() {
-			$props = array(
-				'first_name',
-				'last_name',
-				'company',
-				'address_1',
-				'address_2',
-				'city',
-				'state',
-				'postcode',
-				'country',
-				'email',
-				'phone',
-			);
+		private function register_masking_filters( $user_id ) {
+			$hooks = array();
 
-			foreach ( $props as $prop ) {
-				add_filter( "woocommerce_order_get_billing_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
-				add_filter( "woocommerce_order_get_shipping_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
-				add_filter( "woocommerce_customer_get_billing_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
-				add_filter( "woocommerce_customer_get_shipping_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
+			// Built-in defaults: WooCommerce order/customer getters. These fire
+			// regardless of whether orders use legacy posts or HPOS storage.
+			if ( function_exists( 'WC' ) ) {
+				$props = array(
+					'first_name',
+					'last_name',
+					'company',
+					'address_1',
+					'address_2',
+					'city',
+					'state',
+					'postcode',
+					'country',
+					'email',
+					'phone',
+				);
+				foreach ( $props as $prop ) {
+					$hooks[] = "woocommerce_order_get_billing_{$prop}";
+					$hooks[] = "woocommerce_order_get_shipping_{$prop}";
+					$hooks[] = "woocommerce_customer_get_billing_{$prop}";
+					$hooks[] = "woocommerce_customer_get_shipping_{$prop}";
+				}
+				$hooks[] = 'woocommerce_order_get_customer_ip_address';
+				$hooks[] = 'woocommerce_order_get_customer_note';
 			}
 
-			add_filter( 'woocommerce_order_get_customer_ip_address', array( $this, 'mask_pii_filter' ), 99 );
-			add_filter( 'woocommerce_order_get_customer_note', array( $this, 'mask_pii_filter' ), 99 );
-
 			/**
-			 * Allow extending the WooCommerce (or other CRUD object) getter filters
-			 * that should be masked. Each hook name receives mask_pii_filter().
+			 * Filter the list of hook names that should have PII masking applied.
 			 *
-			 * @param string[] $hooks    Filter hook names.
-			 * @param array    $settings Resolved anonymization settings.
+			 * Any plugin can add its own getter/output filters here so their
+			 * sensitive fields are masked for anonymized support users - the
+			 * mechanism is not WooCommerce specific. Values passing through each
+			 * listed hook are masked (numeric values included, since the hook is
+			 * an explicit declaration that the field is PII).
+			 *
+			 * @param string[] $hooks   Filter hook names.
+			 * @param int      $user_id The support user ID.
 			 */
-			$extra = apply_filters( 'support_access_anonymize_wc_getters', array(), $this->anonymize_settings );
-			foreach ( (array) $extra as $hook ) {
-				add_filter( $hook, array( $this, 'mask_pii_filter' ), 99 );
+			$hooks = apply_filters( 'support_access_anonymize_filters', $hooks, $user_id );
+
+			foreach ( array_unique( (array) $hooks ) as $hook ) {
+				if ( is_string( $hook ) && '' !== $hook ) {
+					add_filter( $hook, array( $this, 'mask_pii_filter' ), 99 );
+				}
 			}
 		}
 
