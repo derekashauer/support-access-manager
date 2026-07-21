@@ -9,7 +9,7 @@
  * @copyright Copyright (c) 2024, Derek Ashauer
  * @license   MIT
  * @link      https://github.com/derekashauer/support-access-manager
- * @version   0.2.1
+ * @version   1.1.0
  *
  * @wordpress-plugin
  * Requires at least: 5.0
@@ -39,6 +39,14 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 		private $parent_slug;
 		private $textdomain;
 		private $default_settings;
+
+		/**
+		 * Resolved anonymization settings for the current support session,
+		 * or null when anonymization is not active for this request.
+		 *
+		 * @var array|null
+		 */
+		private $anonymize_settings = null;
 
 		/**
 		 * Get the singleton instance of Support_Access_Manager.
@@ -79,11 +87,18 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 			$this->default_settings = wp_parse_args(
 				$args['defaults'],
 				array(
-					'duration'      => 1,
-					'duration_unit' => 'weeks',
-					'usage_limit'   => '',
-					'role'          => 'administrator',
-					'locale'        => '',
+					'duration'        => 1,
+					'duration_unit'   => 'weeks',
+					'usage_limit'     => '',
+					'role'            => 'administrator',
+					'locale'          => '',
+					// Default masking level pre-selected on the create form:
+					// off | low | medium | high | custom.
+					'anonymize_level' => 'off',
+					// Optional host-plugin config so an embedding plugin can declare
+					// its own PII fields. Keys: user_meta_keys, post_meta_keys,
+					// options, extra_terms, exclude_keys (all arrays).
+					'anonymize'       => array(),
 				)
 			);
 
@@ -98,6 +113,9 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 
 			// Handle temp admin login by checking the URL parameters.
 			add_action( 'init', array( $this, 'check_access_login' ) );
+
+			// Enable PII masking early when the current user is a flagged support user.
+			add_action( 'init', array( $this, 'maybe_enable_anonymization' ), 1 );
 
 			// Add admin menu page.
 			add_action( 'admin_menu', array( $this, 'add_support_access_menu' ) );
@@ -374,6 +392,66 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 								</td>
 							</tr>
 
+							<tr>
+								<th scope="row">
+									<label for="anonymize_level"><?php esc_html_e( 'Anonymize PII:', $this->textdomain ); ?></label>
+								</th>
+								<td>
+									<select name="anonymize_level" id="anonymize_level">
+										<?php
+										$levels = array(
+											'off'    => __( 'Off - show all data', $this->textdomain ),
+											'low'    => __( 'Low - mask obvious PII fields only', $this->textdomain ),
+											'medium' => __( 'Medium - fields + value scanning (recommended)', $this->textdomain ),
+											'high'   => __( 'High - aggressive masking', $this->textdomain ),
+											'custom' => __( 'Custom - define your own rules', $this->textdomain ),
+										);
+										foreach ( $levels as $level_id => $level_label ) {
+											printf(
+												'<option value="%s" %s>%s</option>',
+												esc_attr( $level_id ),
+												selected( $level_id, $this->default_settings['anonymize_level'], false ),
+												esc_html( $level_label )
+											);
+										}
+										?>
+									</select>
+									<p class="description">
+										<?php esc_html_e( 'Masks sensitive data (emails, names, phone numbers, addresses, etc.) from this support user for their session only. Detection is automatic and best-effort - your real data is never changed.', $this->textdomain ); ?>
+									</p>
+
+									<div id="anonymize_custom_fields" style="display:none; margin-top:12px;">
+										<p>
+											<label for="anonymize_match_terms"><strong><?php esc_html_e( 'Match terms', $this->textdomain ); ?></strong></label><br>
+											<textarea name="anonymize_match_terms" id="anonymize_match_terms" rows="4" class="large-text code"><?php echo esc_textarea( implode( "\n", $this->get_pii_key_terms() ) ); ?></textarea>
+											<span class="description"><?php esc_html_e( 'One term per line (or comma-separated). A meta/option field is masked when its key contains any of these terms.', $this->textdomain ); ?></span>
+										</p>
+										<p>
+											<label for="anonymize_skip_terms"><strong><?php esc_html_e( 'Skip terms', $this->textdomain ); ?></strong></label><br>
+											<textarea name="anonymize_skip_terms" id="anonymize_skip_terms" rows="4" class="large-text code"><?php echo esc_textarea( implode( "\n", $this->get_pii_skip_terms() ) ); ?></textarea>
+											<span class="description"><?php esc_html_e( 'Fields whose key contains any of these terms are never masked, even if they also match above (e.g. "template", "label").', $this->textdomain ); ?></span>
+										</p>
+										<p>
+											<label><input type="checkbox" name="anonymize_value_scan" value="1" checked> <?php esc_html_e( 'Also scan field values for anything that looks like an email / phone / IP address', $this->textdomain ); ?></label><br>
+											<label><input type="checkbox" name="anonymize_mask_core" value="1" checked> <?php esc_html_e( 'Also mask core display names in author/comment listings (best-effort)', $this->textdomain ); ?></label>
+										</p>
+									</div>
+
+									<script>
+									( function() {
+										var sel = document.getElementById( 'anonymize_level' );
+										var box = document.getElementById( 'anonymize_custom_fields' );
+										if ( ! sel || ! box ) { return; }
+										function toggle() {
+											box.style.display = ( 'custom' === sel.value ) ? 'block' : 'none';
+										}
+										sel.addEventListener( 'change', toggle );
+										toggle();
+									} )();
+									</script>
+								</td>
+							</tr>
+
 						</tbody>
 					</table>
 
@@ -454,6 +532,27 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 
 			if ( ! empty( $locale ) ) {
 				update_user_meta( $result['user_id'], 'locale', $locale );
+			}
+
+			// Store the PII masking preference.
+			$level           = isset( $_POST['anonymize_level'] ) ? sanitize_text_field( wp_unslash( $_POST['anonymize_level'] ) ) : 'off';
+			$allowed_levels  = array( 'off', 'low', 'medium', 'high', 'custom' );
+			if ( ! in_array( $level, $allowed_levels, true ) ) {
+				$level = 'off';
+			}
+
+			if ( 'off' !== $level ) {
+				update_user_meta( $result['user_id'], 'support_access_anonymize_level', $level );
+
+				if ( 'custom' === $level ) {
+					$custom = array(
+						'match_terms' => isset( $_POST['anonymize_match_terms'] ) ? $this->parse_terms_input( wp_unslash( $_POST['anonymize_match_terms'] ) ) : array(),
+						'skip_terms'  => isset( $_POST['anonymize_skip_terms'] ) ? $this->parse_terms_input( wp_unslash( $_POST['anonymize_skip_terms'] ) ) : array(),
+						'value_scan'  => ! empty( $_POST['anonymize_value_scan'] ),
+						'mask_core'   => ! empty( $_POST['anonymize_mask_core'] ),
+					);
+					update_user_meta( $result['user_id'], 'support_access_anonymize_custom', $custom );
+				}
 			}
 
 			// Redirect with success message and access token.
@@ -713,6 +812,768 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				)
 			);
 			exit;
+		}
+
+		/* ---------------------------------------------------------------------
+		 * PII anonymization
+		 *
+		 * When a support user is flagged with a masking level, we register
+		 * read-time filters that mask sensitive meta / option / core values for
+		 * that session ONLY. Stored data is never modified, and non-support
+		 * sessions are never affected because the filters are only registered
+		 * when the current user carries the flag.
+		 * ------------------------------------------------------------------- */
+
+		/**
+		 * Register masking filters when the current user is an anonymized support user.
+		 */
+		public function maybe_enable_anonymization() {
+			$user_id = get_current_user_id();
+			if ( ! $user_id ) {
+				return;
+			}
+
+			// Only ever act on our own temporary support users.
+			if ( ! get_user_meta( $user_id, 'support_access_token_hash', true ) ) {
+				return;
+			}
+
+			$settings = $this->get_anonymize_settings( $user_id );
+			if ( empty( $settings ) ) {
+				return;
+			}
+
+			/**
+			 * Master switch to force anonymization on or off for a support user.
+			 *
+			 * @param bool $enabled Whether masking is enabled.
+			 * @param int  $user_id The support user ID.
+			 */
+			if ( ! apply_filters( 'support_access_is_anonymized', true, $user_id ) ) {
+				return;
+			}
+
+			$this->anonymize_settings = $settings;
+
+			add_filter( 'get_user_metadata', array( $this, 'filter_meta_read' ), 10, 5 );
+			add_filter( 'get_post_metadata', array( $this, 'filter_meta_read' ), 10, 5 );
+
+			// Explicitly configured option keys (default: none).
+			foreach ( $settings['options'] as $option_name ) {
+				add_filter( 'option_' . $option_name, array( $this, 'filter_option_read' ), 99 );
+			}
+
+			// Best-effort masking of core display names in author/comment output.
+			if ( ! empty( $settings['mask_core'] ) ) {
+				add_filter( 'the_author', array( $this, 'mask_string_filter' ) );
+				add_filter( 'get_comment_author', array( $this, 'mask_string_filter' ) );
+				add_filter( 'get_comment_author_email', array( $this, 'mask_string_filter' ) );
+			}
+
+			// Attach the PII masker to arbitrary object getter/output filters.
+			// WooCommerce order/customer getters are included as built-in
+			// defaults, but any plugin can register its own hooks via the
+			// support_access_anonymize_filters filter below.
+			$this->register_masking_filters( $user_id );
+
+			// Mask PII in REST API responses. Modern admin screens (WooCommerce
+			// Analytics and the wc-admin customers/orders reports, block/React
+			// editors, etc.) are fed by REST and bypass the meta/option/getter
+			// filters entirely.
+			add_filter( 'rest_post_dispatch', array( $this, 'filter_rest_response' ), 99, 3 );
+		}
+
+		/**
+		 * Attach the PII masker to a list of filter hooks.
+		 *
+		 * This is how sensitive data that is not read through core meta/option
+		 * filters (e.g. WooCommerce CRUD getters, which work on both legacy and
+		 * HPOS storage, or any other plugin's getter/output filters) gets masked.
+		 *
+		 * @param int $user_id The support user ID.
+		 */
+		private function register_masking_filters( $user_id ) {
+			$hooks = array();
+
+			// Built-in defaults: WooCommerce order/customer getters. These fire
+			// regardless of whether orders use legacy posts or HPOS storage.
+			if ( function_exists( 'WC' ) ) {
+				$props = array(
+					'first_name',
+					'last_name',
+					'company',
+					'address_1',
+					'address_2',
+					'city',
+					'state',
+					'postcode',
+					'country',
+					'email',
+					'phone',
+				);
+				foreach ( $props as $prop ) {
+					$hooks[] = "woocommerce_order_get_billing_{$prop}";
+					$hooks[] = "woocommerce_order_get_shipping_{$prop}";
+					$hooks[] = "woocommerce_customer_get_billing_{$prop}";
+					$hooks[] = "woocommerce_customer_get_shipping_{$prop}";
+				}
+				$hooks[] = 'woocommerce_order_get_customer_ip_address';
+				$hooks[] = 'woocommerce_order_get_customer_note';
+			}
+
+			/**
+			 * Filter the list of hook names that should have PII masking applied.
+			 *
+			 * Any plugin can add its own getter/output filters here so their
+			 * sensitive fields are masked for anonymized support users - the
+			 * mechanism is not WooCommerce specific. Values passing through each
+			 * listed hook are masked (numeric values included, since the hook is
+			 * an explicit declaration that the field is PII).
+			 *
+			 * @param string[] $hooks   Filter hook names.
+			 * @param int      $user_id The support user ID.
+			 */
+			$hooks = apply_filters( 'support_access_anonymize_filters', $hooks, $user_id );
+
+			foreach ( array_unique( (array) $hooks ) as $hook ) {
+				if ( is_string( $hook ) && '' !== $hook ) {
+					add_filter( $hook, array( $this, 'mask_pii_filter' ), 99 );
+				}
+			}
+		}
+
+		/**
+		 * Resolve the effective anonymization settings for a support user.
+		 *
+		 * @param int $user_id The support user ID.
+		 * @return array|false Settings array, or false when masking is off.
+		 */
+		private function get_anonymize_settings( $user_id ) {
+			$level = get_user_meta( $user_id, 'support_access_anonymize_level', true );
+			if ( empty( $level ) || 'off' === $level ) {
+				return false;
+			}
+
+			$match_terms = $this->get_pii_key_terms();
+			$skip_terms  = $this->get_pii_skip_terms();
+			$value_scan  = true;
+			$mask_core   = true;
+
+			switch ( $level ) {
+				case 'low':
+					$value_scan = false;
+					$mask_core  = false;
+					break;
+
+				case 'high':
+					// Broaden the match set with more ambiguous but often-personal tokens.
+					$match_terms = array_merge(
+						$match_terms,
+						array( 'name', 'user', 'account', 'contact', 'customer', 'personal', 'note', 'comment' )
+					);
+					break;
+
+				case 'custom':
+					$custom = get_user_meta( $user_id, 'support_access_anonymize_custom', true );
+					if ( is_array( $custom ) ) {
+						if ( ! empty( $custom['match_terms'] ) ) {
+							$match_terms = $custom['match_terms'];
+						}
+						if ( isset( $custom['skip_terms'] ) ) {
+							$skip_terms = (array) $custom['skip_terms'];
+						}
+						$value_scan = ! empty( $custom['value_scan'] );
+						$mask_core  = ! empty( $custom['mask_core'] );
+					}
+					break;
+
+				case 'medium':
+				default:
+					break;
+			}
+
+			$settings = array(
+				'level'        => $level,
+				'match_terms'  => $match_terms,
+				'skip_terms'   => $skip_terms,
+				'value_scan'   => $value_scan,
+				'mask_core'    => $mask_core,
+				'user_meta'    => array(),
+				'post_meta'    => array(),
+				'options'      => array(),
+				'exclude_keys' => array(),
+			);
+
+			// Merge host-plugin (instance) config so an embedding plugin can declare
+			// its own PII fields declaratively.
+			$config = wp_parse_args(
+				(array) $this->default_settings['anonymize'],
+				array(
+					'user_meta_keys' => array(),
+					'post_meta_keys' => array(),
+					'options'        => array(),
+					'extra_terms'    => array(),
+					'exclude_keys'   => array(),
+				)
+			);
+			$settings['user_meta']    = (array) $config['user_meta_keys'];
+			$settings['post_meta']    = (array) $config['post_meta_keys'];
+			$settings['options']      = (array) $config['options'];
+			$settings['exclude_keys'] = (array) $config['exclude_keys'];
+			if ( ! empty( $config['extra_terms'] ) ) {
+				$settings['match_terms'] = array_merge( $settings['match_terms'], (array) $config['extra_terms'] );
+			}
+
+			// Runtime filters so any plugin can tune detection per support user.
+			$settings['match_terms']  = (array) apply_filters( 'support_access_pii_key_terms', $settings['match_terms'], $user_id );
+			$settings['skip_terms']   = (array) apply_filters( 'support_access_pii_skip_terms', $settings['skip_terms'], $user_id );
+			$settings['user_meta']    = (array) apply_filters( 'support_access_anonymize_user_meta', $settings['user_meta'], $user_id );
+			$settings['post_meta']    = (array) apply_filters( 'support_access_anonymize_post_meta', $settings['post_meta'], $user_id );
+			$settings['options']      = (array) apply_filters( 'support_access_anonymize_options', $settings['options'], $user_id );
+			$settings['exclude_keys'] = (array) apply_filters( 'support_access_anonymize_exclude_keys', $settings['exclude_keys'], $user_id );
+			$settings['value_scan']   = (bool) apply_filters( 'support_access_anonymize_enable_value_scan', $settings['value_scan'], $user_id );
+
+			return $settings;
+		}
+
+		/**
+		 * Filter callback for get_user_metadata / get_post_metadata.
+		 *
+		 * @param mixed  $check     Short-circuit value (null by default).
+		 * @param int    $object_id Object ID.
+		 * @param string $meta_key  Meta key being read.
+		 * @param bool   $single    Whether a single value was requested.
+		 * @param string $meta_type 'user' or 'post'.
+		 * @return mixed Masked value(s), or $check to fall through.
+		 */
+		public function filter_meta_read( $check, $object_id, $meta_key, $single, $meta_type ) {
+			if ( null !== $check ) {
+				return $check; // Respect another short-circuit.
+			}
+
+			$settings = $this->anonymize_settings;
+			if ( empty( $settings ) || '' === $meta_key ) {
+				return $check;
+			}
+
+			if ( $this->is_protected_key( $meta_key ) || in_array( $meta_key, $settings['exclude_keys'], true ) ) {
+				return $check;
+			}
+
+			$exact     = ( 'post' === $meta_type ) ? $settings['post_meta'] : $settings['user_meta'];
+			$key_match = in_array( $meta_key, $exact, true ) || $this->is_sensitive_key( $meta_key, $settings );
+
+			// Nothing to do unless the key matches or value scanning is enabled.
+			if ( ! $key_match && empty( $settings['value_scan'] ) ) {
+				return $check;
+			}
+
+			// Read the real value(s) without re-triggering this filter.
+			static $busy = false;
+			if ( $busy ) {
+				return $check;
+			}
+			$busy = true;
+			$raw  = get_metadata( $meta_type, $object_id, $meta_key, false );
+			$busy = false;
+
+			if ( ! is_array( $raw ) || empty( $raw ) ) {
+				return $check;
+			}
+
+			$changed = false;
+			foreach ( $raw as $i => $value ) {
+				if ( $key_match ) {
+					$raw[ $i ] = $this->mask_value( $value );
+					$changed   = true;
+				} elseif ( $this->value_is_pii( $value ) ) {
+					$raw[ $i ] = $this->mask_value( $value );
+					$changed   = true;
+				}
+			}
+
+			if ( ! $changed ) {
+				return $check;
+			}
+
+			return $single ? $raw[0] : $raw;
+		}
+
+		/**
+		 * Filter callback for configured option_{$name} reads.
+		 *
+		 * @param mixed $value The option value.
+		 * @return mixed Masked value.
+		 */
+		public function filter_option_read( $value ) {
+			if ( empty( $this->anonymize_settings ) ) {
+				return $value;
+			}
+			return $this->mask_value( $value );
+		}
+
+		/**
+		 * Generic string masking filter (used for core display names, etc.).
+		 *
+		 * @param mixed $value Incoming value.
+		 * @return mixed Masked value.
+		 */
+		public function mask_string_filter( $value ) {
+			if ( empty( $this->anonymize_settings ) || ! is_string( $value ) || '' === trim( $value ) ) {
+				return $value;
+			}
+			return $this->mask_value( $value );
+		}
+
+		/**
+		 * Masking filter for fields known to be PII (e.g. WooCommerce getters).
+		 *
+		 * Unlike mask_string_filter(), this masks numeric values too, because the
+		 * context guarantees the value is personal data (a phone number, postcode,
+		 * etc.) rather than something used in a calculation.
+		 *
+		 * @param mixed $value Incoming value.
+		 * @return mixed Masked value.
+		 */
+		public function mask_pii_filter( $value ) {
+			if ( empty( $this->anonymize_settings ) || ! is_string( $value ) || '' === trim( $value ) ) {
+				return $value;
+			}
+			return $this->mask_value( $value, true );
+		}
+
+		/**
+		 * Mask PII in REST API responses (wc-admin/analytics, block editors, etc.).
+		 *
+		 * The same key-name detection used for meta is applied recursively to the
+		 * response data, so any field whose key looks like PII (email, first_name,
+		 * billing.*, phone, …) is masked. Structural keys (id, count, total, …) are
+		 * vetoed by the skip list, so counts and totals are left intact.
+		 *
+		 * @param mixed           $response Result to send to the client.
+		 * @param mixed           $server   Server instance (unused).
+		 * @param WP_REST_Request $request  Request used to generate the response.
+		 * @return mixed
+		 */
+		public function filter_rest_response( $response, $server, $request ) {
+			if ( empty( $this->anonymize_settings ) || ! ( $response instanceof WP_REST_Response ) ) {
+				return $response;
+			}
+
+			$route = is_object( $request ) && method_exists( $request, 'get_route' ) ? (string) $request->get_route() : '';
+
+			/**
+			 * REST route prefixes whose responses should be scanned for PII.
+			 * Limited by default to admin data routes to bound overhead.
+			 *
+			 * @param string[] $prefixes Route prefixes (no leading slash).
+			 * @param int      $user_id  The support user ID.
+			 */
+			// Default to read-only reporting routes. Editable routes are excluded
+			// so a masked value can never be saved back over real data; add more
+			// via the filter if you know a route is display-only.
+			$prefixes = apply_filters(
+				'support_access_anonymize_rest_routes',
+				array( 'wc-analytics', 'wp/v2/users' ),
+				get_current_user_id()
+			);
+
+			$matched = false;
+			foreach ( (array) $prefixes as $prefix ) {
+				if ( 0 === strpos( ltrim( $route, '/' ), $prefix ) ) {
+					$matched = true;
+					break;
+				}
+			}
+			if ( ! $matched ) {
+				return $response;
+			}
+
+			$response->set_data( $this->mask_rest_data( $response->get_data() ) );
+			return $response;
+		}
+
+		/**
+		 * Recursively mask values whose keys look like PII within REST data.
+		 *
+		 * @param mixed $data  Data node.
+		 * @param int   $depth Current recursion depth.
+		 * @return mixed
+		 */
+		private function mask_rest_data( $data, $depth = 0 ) {
+			if ( $depth > 12 ) {
+				return $data;
+			}
+
+			if ( is_array( $data ) ) {
+				foreach ( $data as $key => $value ) {
+					if ( is_string( $key ) && is_scalar( $value ) && $this->rest_key_is_pii( $key ) ) {
+						$data[ $key ] = $this->mask_value( $value, true );
+					} else {
+						$data[ $key ] = $this->mask_rest_data( $value, $depth + 1 );
+					}
+				}
+			} elseif ( is_object( $data ) ) {
+				foreach ( get_object_vars( $data ) as $key => $value ) {
+					if ( is_scalar( $value ) && $this->rest_key_is_pii( $key ) ) {
+						$data->$key = $this->mask_value( $value, true );
+					} else {
+						$data->$key = $this->mask_rest_data( $value, $depth + 1 );
+					}
+				}
+			}
+
+			return $data;
+		}
+
+		/**
+		 * Whether a REST response key should be masked.
+		 *
+		 * @param string $key The key.
+		 * @return bool
+		 */
+		private function rest_key_is_pii( $key ) {
+			if ( ! is_string( $key ) || '' === $key ) {
+				return false;
+			}
+			if ( $this->is_protected_key( $key ) || in_array( $key, $this->anonymize_settings['exclude_keys'], true ) ) {
+				return false;
+			}
+			return $this->is_sensitive_key( $key, $this->anonymize_settings );
+		}
+
+		/**
+		 * Determine whether a meta/option key looks sensitive by its name.
+		 *
+		 * Keys are tokenized (split on separators and camelCase) and compared as
+		 * whole tokens. A "skip" term vetoes a match so field definitions and
+		 * settings (e.g. "email_template") are not masked.
+		 *
+		 * @param string $key      The key to test.
+		 * @param array  $settings Resolved settings.
+		 * @return bool
+		 */
+		private function is_sensitive_key( $key, $settings ) {
+			$tokens = $this->tokenize_key( $key );
+			if ( empty( $tokens ) ) {
+				return false;
+			}
+			$normalized = '_' . implode( '_', $tokens ) . '_';
+
+			foreach ( $settings['skip_terms'] as $term ) {
+				if ( $this->term_matches( $term, $tokens, $normalized ) ) {
+					return false;
+				}
+			}
+			foreach ( $settings['match_terms'] as $term ) {
+				if ( $this->term_matches( $term, $tokens, $normalized ) ) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/**
+		 * Split a key into lowercase tokens (handles snake_case, kebab-case, camelCase).
+		 *
+		 * @param string $key The key.
+		 * @return array
+		 */
+		private function tokenize_key( $key ) {
+			$key    = preg_replace( '/([a-z0-9])([A-Z])/', '$1_$2', (string) $key );
+			$key    = strtolower( $key );
+			$tokens = preg_split( '/[^a-z0-9]+/', $key, -1, PREG_SPLIT_NO_EMPTY );
+			return is_array( $tokens ) ? $tokens : array();
+		}
+
+		/**
+		 * Match a single term against a key's tokens.
+		 *
+		 * Single-word terms match a whole token; multi-word terms (with "_", "-"
+		 * or spaces, e.g. "first_name") match as a token sequence.
+		 *
+		 * @param string $term       The term to test.
+		 * @param array  $tokens     The key's tokens.
+		 * @param string $normalized The key normalized to "_a_b_c_".
+		 * @return bool
+		 */
+		private function term_matches( $term, $tokens, $normalized ) {
+			$term = strtolower( trim( (string) $term ) );
+			if ( '' === $term ) {
+				return false;
+			}
+			if ( preg_match( '/[_\- ]/', $term ) ) {
+				$term = '_' . trim( preg_replace( '/[_\- ]+/', '_', $term ), '_' ) . '_';
+				return false !== strpos( $normalized, $term );
+			}
+			return in_array( $term, $tokens, true );
+		}
+
+		/**
+		 * Whether a key must never be masked (session/permission critical).
+		 *
+		 * @param string $key The key.
+		 * @return bool
+		 */
+		private function is_protected_key( $key ) {
+			$key = (string) $key;
+
+			if ( 0 === strpos( $key, 'support_access' ) ) {
+				return true;
+			}
+
+			$protected = array(
+				'locale',
+				'rich_editing',
+				'syntax_highlighting',
+				'admin_color',
+				'use_ssl',
+				'show_admin_bar_front',
+				'session_tokens',
+				'primary_blog',
+				'source_domain',
+				'dismissed_wp_pointers',
+			);
+			if ( in_array( $key, $protected, true ) ) {
+				return true;
+			}
+
+			// Roles/capabilities and user levels (may carry a table prefix on multisite).
+			if ( preg_match( '/(capabilities|user_level)$/', $key ) ) {
+				return true;
+			}
+
+			return false;
+		}
+
+		/**
+		 * Whether a value looks like PII (email / phone / IP) regardless of key.
+		 *
+		 * @param mixed $value The value.
+		 * @return bool
+		 */
+		private function value_is_pii( $value ) {
+			if ( is_bool( $value ) || null === $value || ! is_scalar( $value ) ) {
+				return false;
+			}
+			$value = (string) $value;
+			if ( '' === $value || strlen( $value ) > 2000 ) {
+				return false;
+			}
+			// Email (also matches when embedded in longer text).
+			if ( preg_match( '/[^@\s]+@[^@\s]+\.[^@\s]+/', $value ) ) {
+				return true;
+			}
+			// IPv4.
+			if ( preg_match( '/\b(?:\d{1,3}\.){3}\d{1,3}\b/', $value ) ) {
+				return true;
+			}
+			// Phone / card-like: a run of 7+ digits, optionally spaced by common
+			// separators (catches both whole-value and embedded numbers).
+			if ( preg_match_all( '/\d/', $value ) >= 7 && preg_match( '/(?:\d[\s\-\.\(\)]{0,2}){6,}\d/', $value ) ) {
+				return true;
+			}
+			return false;
+		}
+
+		/**
+		 * Mask a value while preserving its rough shape so records stay distinguishable.
+		 *
+		 * @param mixed $value The value.
+		 * @return mixed
+		 */
+		public function mask_value( $value, $force = false ) {
+			if ( is_array( $value ) ) {
+				$masked = array();
+				foreach ( $value as $key => $val ) {
+					$masked[ $key ] = $this->mask_value( $val, $force );
+				}
+				return $masked;
+			}
+			if ( is_object( $value ) ) {
+				foreach ( get_object_vars( $value ) as $key => $val ) {
+					$value->$key = $this->mask_value( $val, $force );
+				}
+				return $value;
+			}
+			if ( is_bool( $value ) || null === $value ) {
+				return $value;
+			}
+
+			$string = (string) $value;
+			if ( '' === trim( $string ) ) {
+				return $value;
+			}
+
+			// Never mask purely numeric values in the automatic path. They are
+			// frequently used in calculations (order totals, tax, counts,
+			// coordinates) and turning them into a masked string changes their
+			// type, which can trigger fatal "Unsupported operand types" errors in
+			// downstream code. $force is used for fields we know are PII (e.g.
+			// WooCommerce phone/postcode getters), which are display-only.
+			if ( ! $force && is_numeric( $string ) ) {
+				return $value;
+			}
+
+			// Email.
+			if ( is_email( $string ) ) {
+				return $this->mask_email( $string );
+			}
+
+			// Digit-heavy values (phone numbers, postcodes, card-like) - keep last 2.
+			$digits = preg_replace( '/\D/', '', $string );
+			if ( strlen( $digits ) >= 5 && strlen( $digits ) >= ( strlen( $string ) / 2 ) ) {
+				$last = substr( $string, -2 );
+				return str_repeat( '•', max( 3, strlen( $string ) - 2 ) ) . $last;
+			}
+
+			// Generic string - keep the first character.
+			$first = function_exists( 'mb_substr' ) ? mb_substr( $string, 0, 1 ) : substr( $string, 0, 1 );
+			$len   = function_exists( 'mb_strlen' ) ? mb_strlen( $string ) : strlen( $string );
+			return $first . str_repeat( '*', min( 6, max( 3, $len - 1 ) ) );
+		}
+
+		/**
+		 * Mask an email while preserving shape, e.g. j***@e***.com.
+		 *
+		 * @param string $email The email.
+		 * @return string
+		 */
+		private function mask_email( $email ) {
+			$parts  = explode( '@', $email );
+			$local  = isset( $parts[0] ) ? $parts[0] : '';
+			$domain = isset( $parts[1] ) ? $parts[1] : '';
+
+			$masked = ( '' !== $local ? substr( $local, 0, 1 ) : '' ) . '***@';
+
+			if ( '' !== $domain ) {
+				$dot = strrpos( $domain, '.' );
+				if ( false !== $dot ) {
+					$masked .= substr( $domain, 0, 1 ) . '***' . substr( $domain, $dot );
+				} else {
+					$masked .= substr( $domain, 0, 1 ) . '***';
+				}
+			}
+
+			return $masked;
+		}
+
+		/**
+		 * Parse a textarea of terms (newline or comma separated) into a clean array.
+		 *
+		 * @param string $input Raw textarea value.
+		 * @return array
+		 */
+		private function parse_terms_input( $input ) {
+			$parts  = preg_split( '/[\r\n,]+/', (string) $input );
+			$terms  = array();
+			foreach ( (array) $parts as $part ) {
+				$part = strtolower( trim( $part ) );
+				// Allow letters, numbers, spaces, underscores and hyphens.
+				$part = preg_replace( '/[^a-z0-9 _\-]/', '', $part );
+				if ( '' !== $part ) {
+					$terms[] = $part;
+				}
+			}
+			return array_values( array_unique( $terms ) );
+		}
+
+		/**
+		 * Default dictionary of PII key terms (match set).
+		 *
+		 * @return array
+		 */
+		public function get_pii_key_terms() {
+			return array(
+				'email',
+				'mail',
+				'phone',
+				'mobile',
+				'telephone',
+				'fax',
+				'address',
+				'street',
+				'city',
+				'zip',
+				'postcode',
+				'postal',
+				'state',
+				'country',
+				'first_name',
+				'last_name',
+				'full_name',
+				'fullname',
+				'nickname',
+				'billing',
+				'shipping',
+				'dob',
+				'birthdate',
+				'birthday',
+				'ssn',
+				'vat',
+				'tax',
+				'card',
+				'iban',
+				'passport',
+				'license',
+				'ip',
+				'geo',
+				'latitude',
+				'longitude',
+				'company',
+			);
+		}
+
+		/**
+		 * Default skip terms (veto set) - structural/config tokens that are not PII.
+		 *
+		 * @return array
+		 */
+		public function get_pii_skip_terms() {
+			return array(
+				'template',
+				'label',
+				'format',
+				'placeholder',
+				'default',
+				'example',
+				'sample',
+				'title',
+				'subject',
+				'type',
+				'slug',
+				'field',
+				'setting',
+				'settings',
+				'count',
+				'method',
+				'total',
+				'subtotal',
+				'amount',
+				'quantity',
+				'qty',
+				'price',
+				'discount',
+				'currency',
+				'enabled',
+				'disabled',
+				'status',
+				'id',
+				'key',
+				'hash',
+				'token',
+				'nonce',
+				'version',
+				'url',
+				'link',
+				'icon',
+				'image',
+				'color',
+				'style',
+				'class',
+				'option',
+				'schema',
+			);
 		}
 	}
 

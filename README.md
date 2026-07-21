@@ -7,6 +7,7 @@ Support Access Manager is a lightweight PHP class for WordPress that allows temp
 ✅ Limit number of logins per account  
 ✅ Secure login URLs for support access  
 ✅ Cron-based cleanup of expired accounts  
+✅ Optional PII anonymization so support techs can work in the admin without seeing sensitive customer data  
 
 ![Support Access Manager Screenshot](https://raw.githubusercontent.com/derekashauer/support-access-manager/main/screenshot.jpg)
 
@@ -139,6 +140,11 @@ The `defaults` array allows you to set default values for all form fields:
   - Example: 'es_ES' (Spanish)
   - Use WordPress locale codes
 
+- `anonymize_level` (string) - Default PII masking level pre-selected on the form
+  - Default: 'off'
+  - Options: 'off', 'low', 'medium', 'high', 'custom'
+  - See [PII Anonymization](#pii-anonymization) below
+
 ### Example Configurations
 
 #### Set custom defaults for menu label, duration, role
@@ -183,6 +189,151 @@ Then in your plugin's translation files, you can include translations for all th
 - The menu will only be visible to users with the 'manage_options' capability
 - Temporary users are automatically deleted when they expire
 - Access URLs can be configured to expire independently of the user account
+
+---
+
+## PII Anonymization
+
+When creating a temporary user you can choose an **Anonymize PII** level. While that
+support user is logged in, sensitive data (emails, names, phone numbers, addresses, etc.)
+is masked **for their session only** — the underlying data is never modified and other
+users are never affected.
+
+This lets a support technician work throughout the admin area without seeing your
+customers' personal information.
+
+### How it works
+
+Masking happens at read time by filtering `get_user_metadata`, `get_post_metadata`, and
+configured `option_{$name}` reads. Detection is automatic and requires no configuration:
+
+1. **Key-name matching** — a meta/option key is masked when it contains a known PII term
+   (`email`, `phone`, `billing`, `first_name`, `shipping_postcode`, …). Keys are tokenized
+   so unrelated keys aren't caught, and a **skip list** (`template`, `label`, `subject`,
+   `field`, …) prevents field definitions and settings from being masked
+   (e.g. `email` is masked but `email_template` is not).
+2. **Value scanning** (medium/high) — values that look like an email, phone number, or IP
+   address are masked even under an unfamiliar key.
+
+Masks are shape-preserving (e.g. `j***@e***.com`, `••••••42`) so records stay
+distinguishable.
+
+In the automatic (heuristic) path, purely numeric values are **never** masked.
+Order totals, tax, counts and coordinates are used in calculations, and masking
+would change their type and could break other plugins. As a result, PII detected
+only by heuristics and stored as digits only (e.g. a phone number saved as
+`5551234567` under an unknown key) may remain visible; formatted numbers
+(`555-123-4567`) are still masked. Fields that are *known* to be PII — such as
+the WooCommerce getters below — are masked even when numeric.
+
+### Masking data behind getter/output filters
+
+Some data isn't read through core meta/option filters — for example
+WooCommerce order and customer objects (which use their own CRUD getters, and
+store data in custom tables under High-Performance Order Storage). For these,
+the masker can be attached to any filter hook via
+`support_access_anonymize_filters`:
+
+```php
+add_filter( 'support_access_anonymize_filters', function ( $hooks, $user_id ) {
+    $hooks[] = 'my_plugin_get_member_email';
+    $hooks[] = 'my_plugin_get_member_phone';
+    return $hooks;
+}, 10, 2 );
+```
+
+WooCommerce order/customer getters (billing/shipping name, company, address,
+email, phone, postcode, customer IP and note) are included as **built-in
+defaults** when WooCommerce is active, so those screens are masked on both
+legacy and HPOS storage out of the box. Values passing through a listed hook
+are masked even when numeric, since listing the hook is an explicit declaration
+that the field is PII.
+
+### Modern (React / REST) admin screens
+
+Screens like the WooCommerce Analytics **Customers** and **Orders** reports are
+React apps fed by the REST API, so they bypass meta/option/getter filters. PII
+is masked in REST responses too, by applying the same key-name detection
+recursively to the response data (so `email`, `billing.phone`, `postcode`, …
+are masked while `id`, `orders_count`, `total_spent` and other skip-listed keys
+are left intact).
+
+To avoid ever saving a masked value back over real data, only read-only routes
+are scanned by default (`wc-analytics`, `wp/v2/users`). Add display-only routes
+with the `support_access_anonymize_rest_routes` filter:
+
+```php
+add_filter( 'support_access_anonymize_rest_routes', function ( $prefixes, $user_id ) {
+    $prefixes[] = 'my-plugin/v1/reports';
+    return $prefixes;
+}, 10, 2 );
+```
+
+> Combined display-name fields (a single `name` key, as in the Analytics
+> Customers "Name" column) are only masked at the **High** level, because
+> matching a bare `name` token everywhere would over-mask unrelated fields
+> (product names, post names, etc.). Medium masks `first_name`/`last_name`,
+> email, phone and address. Use High, or add `name` via the custom level /
+> `support_access_pii_key_terms`, to hide combined name fields.
+
+### Levels
+
+| Level | Behavior |
+|-------|----------|
+| `off` | No masking (default). |
+| `low` | Key-name matching only. Fewest false positives. |
+| `medium` | Key-name matching + value scanning + core display-name masking. Recommended. |
+| `high` | Adds broader, more ambiguous match terms (`name`, `account`, `note`, …). |
+| `custom` | Define your own match terms and skip terms in the form. |
+
+> Core `user_email` in the native Users list table lives in the `wp_users` table, which has
+> no read filter, so core-field masking (display names in author/comment output) is
+> best-effort. The user-meta / post-meta / option layer is the robust guarantee.
+
+### Configuring PII fields for your plugin
+
+Because this class is meant to be embedded inside your own plugin, you can declare exactly
+which fields hold PII via the `anonymize` config — no third-party opt-in needed:
+
+```php
+Support_Access_Manager::instance( array(
+    'defaults' => array(
+        'anonymize_level' => 'medium',
+    ),
+    'anonymize' => array(
+        'user_meta_keys' => array( 'my_customer_reference', 'crm_contact_id' ),
+        'post_meta_keys' => array( '_internal_customer_note' ),
+        'options'        => array( 'my_plugin_admin_contact_email' ),
+        'extra_terms'    => array( 'taxid', 'membership' ), // added to the match set
+        'exclude_keys'   => array( 'product_name' ),        // never mask these
+    ),
+) );
+```
+
+### Filters
+
+Every filter receives the support user's ID as a second argument.
+
+```php
+// Add or remove match / skip terms.
+add_filter( 'support_access_pii_key_terms',  function ( $terms, $user_id ) { return $terms; }, 10, 2 );
+add_filter( 'support_access_pii_skip_terms', function ( $terms, $user_id ) { return $terms; }, 10, 2 );
+
+// Force-include exact keys.
+add_filter( 'support_access_anonymize_user_meta', function ( $keys, $user_id ) { return $keys; }, 10, 2 );
+add_filter( 'support_access_anonymize_post_meta', function ( $keys, $user_id ) { return $keys; }, 10, 2 );
+add_filter( 'support_access_anonymize_options',   function ( $keys, $user_id ) { return $keys; }, 10, 2 );
+
+// Never mask these keys.
+add_filter( 'support_access_anonymize_exclude_keys', function ( $keys, $user_id ) { return $keys; }, 10, 2 );
+
+// Toggle value scanning, or force masking on/off entirely.
+add_filter( 'support_access_anonymize_enable_value_scan', '__return_true' );
+add_filter( 'support_access_is_anonymized', function ( $enabled, $user_id ) { return $enabled; }, 10, 2 );
+
+// Attach the masker to any getter/output filter (not WooCommerce specific).
+add_filter( 'support_access_anonymize_filters', function ( $hooks, $user_id ) { return $hooks; }, 10, 2 );
+```
 
 ---
 

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Support Access Manager
  * Description: Create temporary WordPress admin users with expiration and access limits.
- * Version: 1.0.0
+ * Version: 1.1.0
  * Author: Derek Ashauer
  * Author URI: https://www.ashwebstudio.com
  * License: MIT
