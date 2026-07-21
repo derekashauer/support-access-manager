@@ -218,11 +218,22 @@ configured `option_{$name}` reads. Detection is automatic and requires no config
 Masks are shape-preserving (e.g. `j***@e***.com`, `••••••42`) so records stay
 distinguishable.
 
-Purely numeric values are **never** masked. Order totals, tax, counts and
-coordinates are used in calculations, and masking would change their type and
-could break other plugins. As a result, PII stored as digits only (e.g. a phone
-number saved as `5551234567` or a numeric postcode) may remain visible; phone
-numbers with any formatting (`555-123-4567`) are still masked.
+In the automatic (heuristic) path, purely numeric values are **never** masked.
+Order totals, tax, counts and coordinates are used in calculations, and masking
+would change their type and could break other plugins. As a result, PII detected
+only by heuristics and stored as digits only (e.g. a phone number saved as
+`5551234567` under an unknown key) may remain visible; formatted numbers
+(`555-123-4567`) are still masked. Fields that are *known* to be PII — such as
+the WooCommerce getters below — are masked even when numeric.
+
+### WooCommerce
+
+WooCommerce order and customer data (including with High-Performance Order
+Storage, where it lives in custom tables rather than post meta) is masked via
+WooCommerce's own getter filters, so billing/shipping name, company, address,
+email, phone and postcode, the customer IP and customer note are all masked on
+order and customer screens. You can add more getter hooks with the
+`support_access_anonymize_wc_getters` filter.
 
 ### Levels
 

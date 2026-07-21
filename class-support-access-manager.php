@@ -869,6 +869,56 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				add_filter( 'get_comment_author', array( $this, 'mask_string_filter' ) );
 				add_filter( 'get_comment_author_email', array( $this, 'mask_string_filter' ) );
 			}
+
+			// WooCommerce stores order/customer data outside core meta (e.g. HPOS
+			// custom tables) and exposes it through getter filters. Hook those so
+			// order and customer PII is masked regardless of the storage backend.
+			if ( function_exists( 'WC' ) ) {
+				$this->register_woocommerce_filters();
+			}
+		}
+
+		/**
+		 * Register WooCommerce order/customer getter filters for masking.
+		 *
+		 * These fire whether orders are stored as posts or in HPOS tables.
+		 */
+		private function register_woocommerce_filters() {
+			$props = array(
+				'first_name',
+				'last_name',
+				'company',
+				'address_1',
+				'address_2',
+				'city',
+				'state',
+				'postcode',
+				'country',
+				'email',
+				'phone',
+			);
+
+			foreach ( $props as $prop ) {
+				add_filter( "woocommerce_order_get_billing_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
+				add_filter( "woocommerce_order_get_shipping_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
+				add_filter( "woocommerce_customer_get_billing_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
+				add_filter( "woocommerce_customer_get_shipping_{$prop}", array( $this, 'mask_pii_filter' ), 99 );
+			}
+
+			add_filter( 'woocommerce_order_get_customer_ip_address', array( $this, 'mask_pii_filter' ), 99 );
+			add_filter( 'woocommerce_order_get_customer_note', array( $this, 'mask_pii_filter' ), 99 );
+
+			/**
+			 * Allow extending the WooCommerce (or other CRUD object) getter filters
+			 * that should be masked. Each hook name receives mask_pii_filter().
+			 *
+			 * @param string[] $hooks    Filter hook names.
+			 * @param array    $settings Resolved anonymization settings.
+			 */
+			$extra = apply_filters( 'support_access_anonymize_wc_getters', array(), $this->anonymize_settings );
+			foreach ( (array) $extra as $hook ) {
+				add_filter( $hook, array( $this, 'mask_pii_filter' ), 99 );
+			}
 		}
 
 		/**
@@ -1055,6 +1105,23 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 		}
 
 		/**
+		 * Masking filter for fields known to be PII (e.g. WooCommerce getters).
+		 *
+		 * Unlike mask_string_filter(), this masks numeric values too, because the
+		 * context guarantees the value is personal data (a phone number, postcode,
+		 * etc.) rather than something used in a calculation.
+		 *
+		 * @param mixed $value Incoming value.
+		 * @return mixed Masked value.
+		 */
+		public function mask_pii_filter( $value ) {
+			if ( empty( $this->anonymize_settings ) || ! is_string( $value ) || '' === trim( $value ) ) {
+				return $value;
+			}
+			return $this->mask_value( $value, true );
+		}
+
+		/**
 		 * Determine whether a meta/option key looks sensitive by its name.
 		 *
 		 * Keys are tokenized (split on separators and camelCase) and compared as
@@ -1194,13 +1261,17 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 		 * @param mixed $value The value.
 		 * @return mixed
 		 */
-		public function mask_value( $value ) {
+		public function mask_value( $value, $force = false ) {
 			if ( is_array( $value ) ) {
-				return array_map( array( $this, 'mask_value' ), $value );
+				$masked = array();
+				foreach ( $value as $key => $val ) {
+					$masked[ $key ] = $this->mask_value( $val, $force );
+				}
+				return $masked;
 			}
 			if ( is_object( $value ) ) {
 				foreach ( get_object_vars( $value ) as $key => $val ) {
-					$value->$key = $this->mask_value( $val );
+					$value->$key = $this->mask_value( $val, $force );
 				}
 				return $value;
 			}
@@ -1213,11 +1284,13 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				return $value;
 			}
 
-			// Never mask purely numeric values. They are frequently used in
-			// calculations (order totals, tax, counts, coordinates) and turning
-			// them into a masked string changes their type, which can trigger
-			// fatal "Unsupported operand types" errors in downstream code.
-			if ( is_numeric( $string ) ) {
+			// Never mask purely numeric values in the automatic path. They are
+			// frequently used in calculations (order totals, tax, counts,
+			// coordinates) and turning them into a masked string changes their
+			// type, which can trigger fatal "Unsupported operand types" errors in
+			// downstream code. $force is used for fields we know are PII (e.g.
+			// WooCommerce phone/postcode getters), which are display-only.
+			if ( ! $force && is_numeric( $string ) ) {
 				return $value;
 			}
 
