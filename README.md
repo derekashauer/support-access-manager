@@ -218,6 +218,12 @@ configured `option_{$name}` reads. Detection is automatic and requires no config
 Masks are shape-preserving (e.g. `j***@e***.com`, `••••••42`) so records stay
 distinguishable.
 
+Purely numeric values are **never** masked. Order totals, tax, counts and
+coordinates are used in calculations, and masking would change their type and
+could break other plugins. As a result, PII stored as digits only (e.g. a phone
+number saved as `5551234567` or a numeric postcode) may remain visible; phone
+numbers with any formatting (`555-123-4567`) are still masked.
+
 ### Levels
 
 | Level | Behavior |

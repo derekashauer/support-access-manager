@@ -1213,6 +1213,14 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				return $value;
 			}
 
+			// Never mask purely numeric values. They are frequently used in
+			// calculations (order totals, tax, counts, coordinates) and turning
+			// them into a masked string changes their type, which can trigger
+			// fatal "Unsupported operand types" errors in downstream code.
+			if ( is_numeric( $string ) ) {
+				return $value;
+			}
+
 			// Email.
 			if ( is_email( $string ) ) {
 				return $this->mask_email( $string );
@@ -1344,6 +1352,15 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				'setting',
 				'settings',
 				'count',
+				'method',
+				'total',
+				'subtotal',
+				'amount',
+				'quantity',
+				'qty',
+				'price',
+				'discount',
+				'currency',
 				'enabled',
 				'disabled',
 				'status',
