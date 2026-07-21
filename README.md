@@ -249,6 +249,33 @@ legacy and HPOS storage out of the box. Values passing through a listed hook
 are masked even when numeric, since listing the hook is an explicit declaration
 that the field is PII.
 
+### Modern (React / REST) admin screens
+
+Screens like the WooCommerce Analytics **Customers** and **Orders** reports are
+React apps fed by the REST API, so they bypass meta/option/getter filters. PII
+is masked in REST responses too, by applying the same key-name detection
+recursively to the response data (so `email`, `billing.phone`, `postcode`, …
+are masked while `id`, `orders_count`, `total_spent` and other skip-listed keys
+are left intact).
+
+To avoid ever saving a masked value back over real data, only read-only routes
+are scanned by default (`wc-analytics`, `wp/v2/users`). Add display-only routes
+with the `support_access_anonymize_rest_routes` filter:
+
+```php
+add_filter( 'support_access_anonymize_rest_routes', function ( $prefixes, $user_id ) {
+    $prefixes[] = 'my-plugin/v1/reports';
+    return $prefixes;
+}, 10, 2 );
+```
+
+> Combined display-name fields (a single `name` key, as in the Analytics
+> Customers "Name" column) are only masked at the **High** level, because
+> matching a bare `name` token everywhere would over-mask unrelated fields
+> (product names, post names, etc.). Medium masks `first_name`/`last_name`,
+> email, phone and address. Use High, or add `name` via the custom level /
+> `support_access_pii_key_terms`, to hide combined name fields.
+
 ### Levels
 
 | Level | Behavior |

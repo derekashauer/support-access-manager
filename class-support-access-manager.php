@@ -875,6 +875,12 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 			// defaults, but any plugin can register its own hooks via the
 			// support_access_anonymize_filters filter below.
 			$this->register_masking_filters( $user_id );
+
+			// Mask PII in REST API responses. Modern admin screens (WooCommerce
+			// Analytics and the wc-admin customers/orders reports, block/React
+			// editors, etc.) are fed by REST and bypass the meta/option/getter
+			// filters entirely.
+			add_filter( 'rest_post_dispatch', array( $this, 'filter_rest_response' ), 99, 3 );
 		}
 
 		/**
@@ -1134,6 +1140,106 @@ if ( ! class_exists( 'Support_Access_Manager' ) ) {
 				return $value;
 			}
 			return $this->mask_value( $value, true );
+		}
+
+		/**
+		 * Mask PII in REST API responses (wc-admin/analytics, block editors, etc.).
+		 *
+		 * The same key-name detection used for meta is applied recursively to the
+		 * response data, so any field whose key looks like PII (email, first_name,
+		 * billing.*, phone, …) is masked. Structural keys (id, count, total, …) are
+		 * vetoed by the skip list, so counts and totals are left intact.
+		 *
+		 * @param mixed           $response Result to send to the client.
+		 * @param mixed           $server   Server instance (unused).
+		 * @param WP_REST_Request $request  Request used to generate the response.
+		 * @return mixed
+		 */
+		public function filter_rest_response( $response, $server, $request ) {
+			if ( empty( $this->anonymize_settings ) || ! ( $response instanceof WP_REST_Response ) ) {
+				return $response;
+			}
+
+			$route = is_object( $request ) && method_exists( $request, 'get_route' ) ? (string) $request->get_route() : '';
+
+			/**
+			 * REST route prefixes whose responses should be scanned for PII.
+			 * Limited by default to admin data routes to bound overhead.
+			 *
+			 * @param string[] $prefixes Route prefixes (no leading slash).
+			 * @param int      $user_id  The support user ID.
+			 */
+			// Default to read-only reporting routes. Editable routes are excluded
+			// so a masked value can never be saved back over real data; add more
+			// via the filter if you know a route is display-only.
+			$prefixes = apply_filters(
+				'support_access_anonymize_rest_routes',
+				array( 'wc-analytics', 'wp/v2/users' ),
+				get_current_user_id()
+			);
+
+			$matched = false;
+			foreach ( (array) $prefixes as $prefix ) {
+				if ( 0 === strpos( ltrim( $route, '/' ), $prefix ) ) {
+					$matched = true;
+					break;
+				}
+			}
+			if ( ! $matched ) {
+				return $response;
+			}
+
+			$response->set_data( $this->mask_rest_data( $response->get_data() ) );
+			return $response;
+		}
+
+		/**
+		 * Recursively mask values whose keys look like PII within REST data.
+		 *
+		 * @param mixed $data  Data node.
+		 * @param int   $depth Current recursion depth.
+		 * @return mixed
+		 */
+		private function mask_rest_data( $data, $depth = 0 ) {
+			if ( $depth > 12 ) {
+				return $data;
+			}
+
+			if ( is_array( $data ) ) {
+				foreach ( $data as $key => $value ) {
+					if ( is_string( $key ) && is_scalar( $value ) && $this->rest_key_is_pii( $key ) ) {
+						$data[ $key ] = $this->mask_value( $value, true );
+					} else {
+						$data[ $key ] = $this->mask_rest_data( $value, $depth + 1 );
+					}
+				}
+			} elseif ( is_object( $data ) ) {
+				foreach ( get_object_vars( $data ) as $key => $value ) {
+					if ( is_scalar( $value ) && $this->rest_key_is_pii( $key ) ) {
+						$data->$key = $this->mask_value( $value, true );
+					} else {
+						$data->$key = $this->mask_rest_data( $value, $depth + 1 );
+					}
+				}
+			}
+
+			return $data;
+		}
+
+		/**
+		 * Whether a REST response key should be masked.
+		 *
+		 * @param string $key The key.
+		 * @return bool
+		 */
+		private function rest_key_is_pii( $key ) {
+			if ( ! is_string( $key ) || '' === $key ) {
+				return false;
+			}
+			if ( $this->is_protected_key( $key ) || in_array( $key, $this->anonymize_settings['exclude_keys'], true ) ) {
+				return false;
+			}
+			return $this->is_sensitive_key( $key, $this->anonymize_settings );
 		}
 
 		/**
